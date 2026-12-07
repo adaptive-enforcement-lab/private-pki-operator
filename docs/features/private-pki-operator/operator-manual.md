@@ -19,22 +19,19 @@ Without this operator, cert-manager's trust-manager atomically swaps the old roo
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#5e7175', 'primaryTextColor': '#f8f8f3', 'primaryBorderColor': '#ccccc7', 'lineColor': '#ccccc7', 'fontFamily': 'monospace', 'background': '#1b1d1e'}}}%%
 graph TD
-    A["cert-manager renews root CA"]
-    B["operator writes old root PEM<br/>to staging ConfigMap"]
-    C["trust-manager Bundle sources<br/>from staging ConfigMap"]
-    D["trust-manager distributes<br/>ca.crt to every namespace"]
-    E["ConfigMap/private-root-ca in every namespace<br/>(mounted by pods as trust anchor)"]
+    A["cert-manager updates root CA Secret"]
+    B["Operator appends new root to staging ConfigMap"]
+    C["trust-manager updates Bundle targets"]
+    D["Workloads load the updated trust anchors"]
 
-    A -->|"CertificateRequest CREATE event (Watch 1)"| B
+    A --> B
     B --> C
-    C -->|"during rotation: both old + new PEMs concatenated"| D
-    D --> E
+    C --> D
 
     style A fill:#65d9ef,color:#1b1d1e,stroke:#ccccc7,stroke-width:1px
     style B fill:#9e6ffe,color:#1b1d1e,stroke:#ccccc7,stroke-width:1px
     style C fill:#fd971e,color:#1b1d1e,stroke:#ccccc7,stroke-width:1px
     style D fill:#65d9ef,color:#1b1d1e,stroke:#ccccc7,stroke-width:1px
-    style E fill:#a7e22e,color:#1b1d1e,stroke:#ccccc7,stroke-width:1px
 ```
 
 The staging ConfigMap (`private-root-ca-trust-anchor` in `cert-manager` namespace) is the authoritative trust source throughout the rotation lifecycle. It is written only by the operator. trust-manager reads from it and distributes its contents cluster-wide.
@@ -46,7 +43,7 @@ The staging ConfigMap (`private-root-ca-trust-anchor` in `cert-manager` namespac
 graph TD
     Idle(["Idle"])
     Preserving["PreservingOldRoot<br/><small>poll: every 10s</small>"]
-    Dual["DualTrustActive<br/><small>BOTH roots simultaneously trusted</small>"]
+    Dual["DualTrustActive<br/><small>Both roots staged</small>"]
     Awaiting["AwaitingReissuance<br/><small>poll: every 30s · timeout: 15m (Warning, holds state)</small>"]
     Verifying["VerifyingChain<br/><small>poll: every 30s until all pass</small>"]
     Complete(["Complete"])
@@ -56,7 +53,7 @@ graph TD
     Preserving -.->|"SameKeyRenewal:<br/>SKID unchanged AND no active CertificateRequest<br/>(rotationPolicy=Never — validity extension)"| Idle
     Dual -->|"append new root PEM to staging ConfigMap;<br/>patch Issuing=True on each intermediate CA"| Awaiting
     Awaiting -->|"every intermediate CA AKID == new root SKID"| Verifying
-    Verifying -->|"AKID→SKID chain walk passes<br/>for all intermediates"| Complete
+    Verifying -->|"Certificate checks pass for discovered<br/>intermediates and leaves"| Complete
     Complete -->|"trim old root PEM from staging ConfigMap;<br/>reset rotation state"| Idle
 
     style Idle fill:#5e7175,color:#f8f8f3,stroke:#ccccc7,stroke-width:1px
@@ -71,9 +68,11 @@ graph TD
 
 Every transition is recorded in `PKIRotation.status`. Every phase is idempotent — the operator can restart at any point and converge correctly.
 
-### Zero-gap proof
+### Trust overlap and workload reload
 
-When the CertificateRequest is created (the trigger for `PreservingOldRoot`), the staging ConfigMap already holds the old root PEM — it was written there at the previous `Complete` step and has been the sole Bundle source ever since. The operator extends the ConfigMap to hold both PEMs before cert-manager writes the new cert to the Secret. trust-manager sees a single ConfigMap change with two concatenated certs. There is never a moment with zero roots, or with only the new root, before intermediate re-issuance completes.
+During steady state, the staging ConfigMap holds the current root and serves as the Bundle source. When cert-manager renews the root, the operator can detect the in-flight `CertificateRequest` or the change in the root Secret. It appends the new root to the staging ConfigMap after the root Secret changes, leaving the old root in place during the reissuance cascade.
+
+`DualTrustActive=True` records the successful staging ConfigMap update. The operator then triggers intermediate reissuance in the same reconciliation. trust-manager distributes the updated bundle asynchronously, and consumers may need to reload their trust stores. Before retiring the old root, the operator checks the discovered cert-manager certificates. Applications load their serving certificates separately, so check live TLS handshakes when validating a rotation for a workload.
 
 ### Intermediate discovery
 
